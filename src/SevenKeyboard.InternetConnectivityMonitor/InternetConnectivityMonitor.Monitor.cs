@@ -1,0 +1,394 @@
+namespace SevenKeyboard;
+
+public static partial class InternetConnectivityMonitor
+{
+    internal interface IBackend : IDisposable
+    {
+        uint GetConnectivity();
+        void Start(Action<uint> changed);
+    }
+
+    internal sealed class Monitor : IDisposable
+    {
+        private const int ProcessExitWaitMilliseconds = 1000;
+        private readonly IBackend _backend;
+        private readonly object _gate = new();
+        private readonly AutoResetEvent _wake = new(false);
+        private readonly Queue<Request> _requests = new();
+        private readonly List<Subscription> _subscriptions = [];
+        private readonly List<Notification> _notifications = [];
+        private Thread? _thread;
+        private bool _starting;
+        private bool _monitoring;
+        private bool _connected;
+        private bool _stopping;
+        private bool _finished;
+        private Exception? _failure;
+        private long _nextOrder;
+        private long _cursor;
+
+        internal Monitor(IBackend backend) => _backend = backend;
+
+        internal Exception? Failure
+        {
+            get
+            {
+                lock (_gate)
+                    return _failure;
+            }
+        }
+
+        internal bool TryGet(out bool connected, bool useCache = false)
+        {
+            connected = false;
+            try
+            {
+                if (useCache)
+                {
+                    lock (_gate)
+                    {
+                        if (_monitoring && !_stopping && _failure is null)
+                        {
+                            connected = _connected;
+                            return true;
+                        }
+                    }
+                }
+                bool value = false;
+                Invoke(() =>
+                {
+                    if (useCache)
+                    {
+                        EnsureMonitoring();
+                        lock (_gate)
+                            value = _connected;
+                    }
+                    else
+                        value = HasInternet(_backend.GetConnectivity());
+                });
+                connected = value;
+                return true;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        internal Subscription Subscribe(Action<bool> callback, bool prepend = false)
+        {
+            ArgumentNullException.ThrowIfNull(callback);
+            Subscription? result = null;
+            Invoke(() =>
+            {
+                EnsureMonitoring();
+                lock (_gate)
+                {
+                    Subscription? previous = _subscriptions.Find(item => ReferenceEquals(item.Callback, callback));
+                    if (previous is not null)
+                        Remove(previous);
+                    result = new Subscription(this, callback);
+                    if (prepend)
+                        _subscriptions.Insert(0, result);
+                    else
+                        _subscriptions.Add(result);
+                }
+            });
+            return result!;
+        }
+
+        internal void Unsubscribe(Subscription subscription)
+        {
+            lock (_gate)
+                Remove(subscription);
+            if (Thread.CurrentThread != _thread)
+                subscription.Completion.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult();
+        }
+
+        private void Remove(Subscription subscription)
+        {
+            subscription.Active = false;
+            _subscriptions.Remove(subscription);
+            if (!subscription.Executing)
+                subscription.Complete();
+        }
+
+        private void EnsureMonitoring()
+        {
+            if (_monitoring)
+                return;
+            bool connected = HasInternet(_backend.GetConnectivity());
+            lock (_gate)
+            {
+                _connected = connected;
+                _starting = true;
+            }
+            try
+            {
+                // Preserve the original query-before-Advise baseline. No initial notification.
+                _backend.Start(Receive);
+                lock (_gate)
+                    _monitoring = true;
+            }
+            catch
+            {
+                lock (_gate)
+                    _notifications.Clear();
+                throw;
+            }
+            finally
+            {
+                lock (_gate)
+                    _starting = false;
+            }
+        }
+
+        private void Receive(uint connectivity)
+        {
+            lock (_gate)
+            {
+                if (_stopping || !(_starting || _monitoring))
+                    return;
+                bool connected = HasInternet(connectivity);
+                if (_connected == connected)
+                    return;
+                _connected = connected;
+                Notification? notification = _notifications.Find(item => item.Connected == connected);
+                if (notification is null)
+                {
+                    notification = new Notification(connected, ++_nextOrder);
+                    _notifications.Add(notification);
+                }
+                // Two independent one-shot timers: resetting one does not cancel or reorder the other.
+                notification.Due = Environment.TickCount64 + 1;
+                notification.Pending = true;
+                _wake.Set();
+            }
+        }
+
+        private void Invoke(Action action)
+        {
+            if (Thread.CurrentThread == _thread)
+            {
+                lock (_gate)
+                    ObjectDisposedException.ThrowIf(_stopping, this);
+                action();
+                return;
+            }
+            Request request = new(action);
+            lock (_gate)
+            {
+                ObjectDisposedException.ThrowIf(_stopping, this);
+                if (_failure is not null)
+                    throw new InvalidOperationException("The monitor stopped.", _failure);
+                if (_thread is null)
+                {
+                    Thread thread = new(Run) { IsBackground = true, Name = nameof(InternetConnectivityMonitor) };
+                    thread.SetApartmentState(ApartmentState.MTA);
+                    thread.Start();
+                    _thread = thread;
+                }
+                _requests.Enqueue(request);
+                _wake.Set();
+            }
+            request.Completion.Task.GetAwaiter().GetResult();
+        }
+
+        private void Run()
+        {
+            Exception? failure = null;
+            try
+            {
+                while (true)
+                {
+                    Request? request = null;
+                    Notification? notification = null;
+                    int wait = Timeout.Infinite;
+                    lock (_gate)
+                    {
+                        if (_stopping)
+                            break;
+                        if (_requests.Count != 0)
+                            request = _requests.Dequeue();
+                        else
+                        {
+                            long now = Environment.TickCount64;
+                            notification = TakeDue(now);
+                            if (notification is null && _notifications.Count != 0)
+                                wait = (int)Math.Clamp(_notifications.Min(item => item.Due) - now, 1, int.MaxValue);
+                        }
+                    }
+                    if (request is not null)
+                    {
+                        try
+                        {
+                            request.Action();
+                            request.Completion.SetResult();
+                        }
+                        catch (Exception exception)
+                        {
+                            request.Completion.SetException(exception);
+                        }
+                    }
+                    else if (notification is not null)
+                        Dispatch(notification);
+                    else
+                        _wake.WaitOne(wait);
+                }
+            }
+            catch (Exception exception)
+            {
+                failure = exception;
+            }
+            finally
+            {
+                try
+                {
+                    _backend.Dispose();
+                }
+                catch (Exception exception)
+                {
+                    failure ??= exception;
+                }
+                lock (_gate)
+                {
+                    _failure = failure;
+                    _stopping = true;
+                    _monitoring = false;
+                    foreach (Subscription subscription in _subscriptions)
+                    {
+                        subscription.Active = false;
+                        subscription.Complete(failure);
+                    }
+                    _subscriptions.Clear();
+                    _notifications.Clear();
+                    while (_requests.TryDequeue(out Request? request))
+                        request.Completion.TrySetException(failure ?? new ObjectDisposedException(nameof(Monitor)));
+                    _finished = true;
+                    _wake.Dispose();
+                }
+            }
+        }
+
+        private Notification? TakeDue(long now)
+        {
+            Notification? notification = _notifications.Find(item =>
+                item.Order > _cursor && item.Pending && item.Due <= now);
+            if (notification is null)
+            {
+                _cursor = 0;
+                notification = _notifications.Find(item => item.Pending && item.Due <= now);
+            }
+            if (notification is not null)
+            {
+                _cursor = notification.Order;
+                notification.Pending = false;
+            }
+            return notification;
+        }
+
+        private void Dispatch(Notification notification)
+        {
+            int index = 0;
+            while (true)
+            {
+                Subscription subscription;
+                lock (_gate)
+                {
+                    if (_stopping || index >= _subscriptions.Count)
+                        break;
+                    // AHK enumerates the live indexed array. Removal/repositioning can skip or revisit entries.
+                    subscription = _subscriptions[index++];
+                    subscription.Executing = true;
+                }
+                Exception? failure = null;
+                try
+                {
+                    subscription.Callback(notification.Connected);
+                }
+                catch (Exception exception)
+                {
+                    failure = exception;
+                }
+                lock (_gate)
+                {
+                    subscription.Executing = false;
+                    if (failure is not null)
+                    {
+                        // Failure isolation is intentional: continue with the next remaining subscriber.
+                        int removedIndex = _subscriptions.IndexOf(subscription);
+                        if (removedIndex >= 0)
+                        {
+                            _subscriptions.RemoveAt(removedIndex);
+                            if (removedIndex < index)
+                                index--;
+                        }
+                        subscription.Active = false;
+                        subscription.Complete(failure);
+                    }
+                    else if (!subscription.Active)
+                        subscription.Complete();
+                }
+            }
+            lock (_gate)
+            {
+                // A bound one-shot timer is deleted after return unless it was re-armed while running.
+                if (!notification.Pending)
+                    _notifications.Remove(notification);
+            }
+        }
+
+        // Best-effort exit cleanup stays on the COM owner thread. A blocked callback or forced
+        // termination can prevent cleanup; process exit must not wait indefinitely for user code.
+        internal void StopForProcessExit()
+        {
+            Thread? thread = RequestStop();
+            if (thread is not null && Thread.CurrentThread != thread)
+                thread.Join(ProcessExitWaitMilliseconds);
+        }
+
+        public void Dispose()
+        {
+            Thread? thread = RequestStop();
+            if (thread is not null && Thread.CurrentThread != thread)
+                thread.Join();
+        }
+
+        private Thread? RequestStop()
+        {
+            lock (_gate)
+            {
+                _stopping = true;
+                Thread? thread = _thread;
+                if (!_finished)
+                {
+                    if (thread is not null)
+                        _wake.Set();
+                    else
+                    {
+                        _finished = true;
+                        _wake.Dispose();
+                    }
+                }
+                return thread;
+            }
+        }
+
+        internal static bool HasInternet(uint connectivity) => (connectivity & 0x440) != 0;
+
+        private sealed class Request(Action action)
+        {
+            internal Action Action { get; } = action;
+            internal TaskCompletionSource Completion { get; } =
+                new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        private sealed class Notification(bool connected, long order)
+        {
+            internal bool Connected { get; } = connected;
+            internal long Order { get; } = order;
+            internal long Due { get; set; }
+            internal bool Pending { get; set; }
+        }
+    }
+}
