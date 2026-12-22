@@ -125,7 +125,7 @@ public static partial class InternetConnectivityMonitor
             }
             try
             {
-                // Preserve the original query-before-Advise baseline. No initial notification.
+                // Query the baseline before Advise. No initial notification.
                 _backend.Start(Receive);
                 lock (_gate)
                     _monitoring = true;
@@ -297,7 +297,7 @@ public static partial class InternetConnectivityMonitor
                 {
                     if (_stopping || index >= _subscriptions.Count)
                         break;
-                    // AHK enumerates the live indexed array. Removal/repositioning can skip or revisit entries.
+                    // Enumerate the live list by index. Removal/repositioning can skip or revisit entries.
                     subscription = _subscriptions[index++];
                     subscription.Executing = true;
                 }
