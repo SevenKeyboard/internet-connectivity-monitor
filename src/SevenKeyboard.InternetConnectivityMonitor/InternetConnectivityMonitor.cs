@@ -53,6 +53,7 @@ public static partial class InternetConnectivityMonitor
         internal Action<bool> Callback { get; }
         internal bool Active { get; set; } = true;
         internal bool Executing { get; set; }
+        internal Exception? Failure { get; set; }
 
         /// <summary>Completes after removal and any running callback; faults if that callback throws.</summary>
         /// <remarks>An uncaught callback exception ends only this subscription. Do not wait for

@@ -16,6 +16,8 @@ internal static class Program
         {
             QueryAndStartup();
             InitializationFailure();
+            ServiceRestart();
+            QueryDuringCallback();
             RegistrationOrder();
             FailureIsolation();
             ReplaceWhileExecuting();
@@ -106,6 +108,82 @@ internal static class Program
         Check(monitor.TryGet(out connected, true) && connected, "Startup failure poisoned later retries.");
         Check(backend.Starts == 3, "Unexpected startup retry count.");
         Console.WriteLine("PASS: query/startup failures remain distinct and retryable.");
+    }
+
+    private static void ServiceRestart()
+    {
+        FakeBackend backend = new() { Current = 0x40 };
+        using Monitor monitor = new(backend);
+        ConcurrentQueue<bool> values = new();
+        using Subscription subscription = monitor.Subscribe(values.Enqueue);
+
+        // The service restarts: the old connection stays dead and its events stop.
+        backend.BreakConnection();
+        backend.Current = 0;
+        Check(monitor.TryGet(out bool connected) && !connected, "Query did not recover with a new connection.");
+        Check(backend.Starts == 2, "Events were not registered on the new connection.");
+        Until(() => values.Count == 1, "The change missed during the restart was not reported.");
+        Check(monitor.TryGet(out connected, true) && !connected, "Cache kept the state from before the restart.");
+        backend.Emit(0x40);
+        Until(() => values.Count == 2, "New connection delivers no events.");
+        Check(values.ToArray().SequenceEqual(new[] { false, true }), "Wrong transitions after the restart.");
+
+        // The service stays down: the cache must not keep answering with an old value.
+        backend.QueryFailure = Failure("service down");
+        Check(!monitor.TryGet(out _), "Query succeeded without a service.");
+        Check(!monitor.TryGet(out _, true), "Cached query hid the lost connection.");
+        backend.QueryFailure = null;
+        backend.Current = 0;
+        // The query itself works again even while events cannot be registered.
+        backend.StartFailure = Failure("advise");
+        Check(monitor.TryGet(out connected) && !connected, "Failed event registration hid a valid answer.");
+        backend.StartFailure = null;
+        Check(monitor.TryGet(out connected, true) && !connected, "Monitoring did not recover after the outage.");
+        Until(() => values.Count == 3, "Change during the outage was not reported.");
+        Check(!subscription.Completion.IsCompleted, "Subscription ended with the old connection.");
+        Console.WriteLine("PASS: a lost connection is replaced once, events are registered again, no stale cache.");
+    }
+
+    private static void QueryDuringCallback()
+    {
+        FakeBackend backend = new();
+        using Monitor monitor = new(backend);
+        using ManualResetEventSlim entered = new();
+        using ManualResetEventSlim release = new();
+        ConcurrentQueue<bool> values = new();
+        bool nested = false;
+        using Subscription subscription = monitor.Subscribe(value =>
+        {
+            values.Enqueue(value);
+            if (values.Count != 1)
+                return;
+            entered.Set();
+            Check(release.Wait(Timeout), "Callback release timed out.");
+            nested = monitor.TryGet(out bool connected) && connected;
+        });
+        backend.Emit(0x40);
+        Check(entered.Wait(Timeout), "Callback did not start.");
+        try
+        {
+            // A UI thread may ask while a callback waits for that same UI thread.
+            Task<bool> query = Task.Run(() => monitor.TryGet(out bool connected) && connected);
+            Check(query.Wait(TimeSpan.FromSeconds(2)) && query.Result, "Query waited for a running callback.");
+            Task<Subscription> added = Task.Run(() => monitor.Subscribe(_ => { }));
+            Check(added.Wait(TimeSpan.FromSeconds(2)), "Subscribe waited for a running callback.");
+            added.Result.Dispose();
+            backend.Emit(0);
+            backend.Emit(0x40);
+            // The two states are independent one-shot timers; let both fall due so that their order is defined.
+            Thread.Sleep(20);
+        }
+        finally
+        {
+            release.Set();
+        }
+        Until(() => values.Count == 3, "Changes during the callback were lost.");
+        Check(values.ToArray().SequenceEqual(new[] { true, false, true }), "Callback order changed.");
+        Check(nested, "Query inside a callback failed.");
+        Console.WriteLine("PASS: queries and subscriptions do not wait for a running callback; order is kept.");
     }
 
     private static void RegistrationOrder()
@@ -276,10 +354,10 @@ internal static class Program
             Check(exitStop.Wait(TimeSpan.FromSeconds(3)), "Exit stop waited indefinitely for a callback.");
             // Allow scheduling overhead beyond the one-second join budget.
             Check(exitStop.Result < TimeSpan.FromSeconds(2), "Exit stop exceeded its bounded wait.");
-            Check(backend.Stops == 0, "Exit stop disposed the backend while its owner was in a callback.");
+            Check(backend.Stops == 1, "A blocked callback prevented the backend cleanup.");
             Check(!subscription.Completion.IsCompleted, "Exit stop completed before the callback returned.");
             disposal = Task.Run(monitor.Dispose);
-            Check(!disposal.Wait(50), "Explicit Dispose stopped waiting for the owner worker.");
+            Check(!disposal.Wait(50), "Explicit Dispose stopped waiting for the callback.");
         }
         finally
         {
@@ -287,9 +365,9 @@ internal static class Program
         }
         Check(disposal!.Wait(Timeout), "Explicit cleanup did not finish after callback release.");
         subscription.Completion.GetAwaiter().GetResult();
-        Check(backend.Stops == 1, "Backend was not cleaned up after callback release.");
-        Check(backend.DisposeThreadId == backend.OwnerThreadId, "Delayed cleanup left the COM owner thread.");
-        Console.WriteLine("PASS: blocked callback bounds exit wait; explicit Dispose waits and owner cleanup follows release.");
+        Check(backend.Stops == 1, "Backend was cleaned up twice.");
+        Check(backend.DisposeThreadId == backend.OwnerThreadId, "Cleanup left the COM owner thread.");
+        Console.WriteLine("PASS: blocked callback bounds exit wait and does not hold back cleanup; explicit Dispose waits.");
     }
 
     private static void ProcessExitOnWorker()
@@ -307,14 +385,14 @@ internal static class Program
         });
         backend.Emit(0x40);
         // Do not join the worker on a failing assertion: this test must detect a self-join deadlock.
-        Check(returned.Wait(TimeSpan.FromSeconds(3)), "Exit stop deadlocked on its own worker.");
-        Check(elapsed < TimeSpan.FromMilliseconds(750), "Exit stop waited for its own worker.");
+        Check(returned.Wait(TimeSpan.FromSeconds(3)), "Exit stop deadlocked on its own callback.");
+        Check(elapsed < TimeSpan.FromMilliseconds(750), "Exit stop waited for its own callback.");
         subscription.Completion.WaitAsync(Timeout).GetAwaiter().GetResult();
         monitor.Dispose();
         subscription.Dispose();
         Check(backend.Stops == 1, "Worker exit stop did not clean up.");
         Check(backend.DisposeThreadId == backend.OwnerThreadId, "Worker exit cleanup changed threads.");
-        Console.WriteLine("PASS: process-exit stop on the owner worker returns without self-joining.");
+        Console.WriteLine("PASS: process-exit stop inside a callback returns without self-joining.");
     }
 
     private static void Coalescing()
@@ -322,60 +400,36 @@ internal static class Program
         FakeBackend backend = new();
         using Monitor monitor = new(backend);
         ConcurrentQueue<bool> values = new();
-        using Subscription subscription = monitor.Subscribe(values.Enqueue);
-
-        // Block the worker inside a fresh query while native notifications still update the cache.
-        backend.QueryEntered = new ManualResetEventSlim();
-        backend.QueryRelease = new ManualResetEventSlim();
-        Task query = Task.Run(() => Check(monitor.TryGet(out _), "Blocking fresh query failed."));
-        Check(backend.QueryEntered.Wait(Timeout), "Query did not block.");
+        using ManualResetEventSlim entered = new();
+        using ManualResetEventSlim release = new();
+        // Block the first callback while native notifications still update the cache.
+        using Subscription subscription = monitor.Subscribe(value =>
+        {
+            values.Enqueue(value);
+            if (values.Count != 1)
+                return;
+            entered.Set();
+            Check(release.Wait(Timeout), "Burst release timed out.");
+        });
+        backend.Emit(0x40);
+        Check(entered.Wait(Timeout), "Callback did not block.");
         try
         {
-            backend.Emit(0x40);
             backend.Emit(0);
             backend.Emit(0x400);
-            Check(monitor.TryGet(out bool connected, true) && connected, "Burst did not immediately update cache.");
+            backend.Emit(0);
+            Check(monitor.TryGet(out bool connected, true) && !connected, "Burst did not immediately update cache.");
             Thread.Sleep(20);
         }
         finally
         {
-            backend.QueryRelease.Set();
+            release.Set();
         }
-        Check(query.Wait(Timeout), "Query did not resume.");
-        Until(() => values.Count == 2, "Both independently pending states were not delivered.");
-        Check(values.ToArray().SequenceEqual(new[] { true, false }), "Pending states lost their creation order.");
-        Check(monitor.TryGet(out bool current, true) && current, "Delayed false overwrote the current true cache.");
+        Until(() => values.Count == 3, "Both independently pending states were not delivered.");
+        Check(values.ToArray().SequenceEqual(new[] { true, false, true }), "Pending states lost their creation order.");
+        Check(monitor.TryGet(out bool current, true) && !current, "Delayed true overwrote the current false cache.");
         Thread.Sleep(30);
-        Check(values.Count == 2, "Repeated true did not coalesce.");
-        backend.QueryEntered.Dispose();
-        backend.QueryRelease.Dispose();
-        backend.QueryEntered = null;
-        backend.QueryRelease = null;
-
-        // One-shot records disappear after dispatch, so a later burst has a new creation order.
-        while (values.TryDequeue(out _)) { }
-        backend.QueryEntered = new ManualResetEventSlim();
-        backend.QueryRelease = new ManualResetEventSlim();
-        query = Task.Run(() => Check(monitor.TryGet(out _), "Second blocking query failed."));
-        Check(backend.QueryEntered.Wait(Timeout), "Second query did not block.");
-        try
-        {
-            backend.Emit(0);
-            backend.Emit(0x40);
-            backend.Emit(0);
-            Thread.Sleep(20);
-        }
-        finally
-        {
-            backend.QueryRelease.Set();
-        }
-        Check(query.Wait(Timeout), "Second query did not resume.");
-        Until(() => values.Count == 2, "Second burst missing.");
-        Check(values.ToArray().SequenceEqual(new[] { false, true }), "Completed timers retained stale creation order.");
-        backend.QueryEntered.Dispose();
-        backend.QueryRelease.Dispose();
-        backend.QueryEntered = null;
-        backend.QueryRelease = null;
+        Check(values.Count == 3, "Repeated false did not coalesce.");
         Console.WriteLine("PASS: per-state delay/coalescing, creation order, cache independent of delayed payload.");
     }
 
@@ -438,6 +492,7 @@ internal static class Program
                 Check(monitor.TryGet(out bool connected), "Real NLM fresh query failed.");
                 using Subscription subscription = monitor.Subscribe(_ => { });
                 Check(monitor.TryGet(out _, true), "Real NLM cached query failed.");
+                RealNlmReconnect();
                 subscription.Dispose();
                 subscription.Completion.GetAwaiter().GetResult();
                 Console.WriteLine($"PASS: read-only NLM query/Advise/subscription disposal, Internet={connected}.");
@@ -453,6 +508,17 @@ internal static class Program
         shared.Dispose();
         Check(InternetConnectivityMonitor.TryGet(out _, true), "Public shared cache stopped after disposal.");
         Console.WriteLine("PASS: real NLM Unadvise/release and public static API.");
+    }
+
+    // Read-only: drops and rebuilds this process's own connection and event registration.
+    private static void RealNlmReconnect()
+    {
+        using InternetConnectivityMonitor.NlmBackend backend = new();
+        uint before = backend.GetConnectivity();
+        backend.Start(_ => { });
+        backend.Reset();
+        Check(Monitor.HasInternet(backend.GetConnectivity()) == Monitor.HasInternet(before), "Real NLM reconnect failed.");
+        backend.Start(_ => { });
     }
 
     private static COMException Failure(string operation) =>
@@ -490,18 +556,16 @@ internal static class Program
         internal Exception? QueryFailure;
         internal Exception? StartFailure;
         internal Action? OnStart;
-        internal ManualResetEventSlim? QueryEntered;
-        internal ManualResetEventSlim? QueryRelease;
         private Action<uint>? _changed;
+        private bool _broken;
 
         public uint GetConnectivity()
         {
             OwnerThreadId = Environment.CurrentManagedThreadId;
             if (QueryFailure is not null)
                 throw QueryFailure;
-            QueryEntered?.Set();
-            if (QueryRelease is not null)
-                Check(QueryRelease.Wait(Timeout), "Fake query release timed out.");
+            if (_broken)
+                throw Failure("dead connection");
             return Current;
         }
 
@@ -512,6 +576,18 @@ internal static class Program
                 throw StartFailure;
             _changed = changed;
             OnStart?.Invoke();
+        }
+
+        internal void BreakConnection()
+        {
+            _broken = true;
+            _changed = null;
+        }
+
+        public void Reset()
+        {
+            _broken = false;
+            _changed = null;
         }
 
         internal void Emit(uint connectivity)

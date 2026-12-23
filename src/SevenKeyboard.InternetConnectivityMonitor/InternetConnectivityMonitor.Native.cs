@@ -86,31 +86,34 @@ public static partial class InternetConnectivityMonitor
             }
         }
 
+        // The result is ignored: Unadvise fails when the service behind the connection is gone.
+        public void Reset() => _ = Release();
+
         public void Dispose()
         {
-            try
+            int result = Release();
+            if (_comInitialized)
+                CoUninitialize();
+            _comInitialized = false;
+            Marshal.ThrowExceptionForHR(result);
+        }
+
+        private int Release()
+        {
+            int result = 0;
+            if (_connectionPoint != 0)
             {
-                if (_connectionPoint != 0)
-                {
-                    int result = ((delegate* unmanaged[Stdcall]<nint, uint, int>)Method(_connectionPoint, 6))(
-                        _connectionPoint, _cookie);
-                    Marshal.ThrowExceptionForHR(result);
-                }
+                result = ((delegate* unmanaged[Stdcall]<nint, uint, int>)Method(_connectionPoint, 6))(
+                    _connectionPoint, _cookie);
+                Marshal.Release(_connectionPoint);
             }
-            finally
-            {
-                if (_connectionPoint != 0)
-                    Marshal.Release(_connectionPoint);
-                _connectionPoint = 0;
-                _cookie = 0;
-                _sink = null;
-                if (_manager != 0)
-                    Marshal.Release(_manager);
-                _manager = 0;
-                if (_comInitialized)
-                    CoUninitialize();
-                _comInitialized = false;
-            }
+            _connectionPoint = 0;
+            _cookie = 0;
+            _sink = null;
+            if (_manager != 0)
+                Marshal.Release(_manager);
+            _manager = 0;
+            return result;
         }
 
         private static nint Method(nint instance, int index) => (*(nint**)instance)[index];

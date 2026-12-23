@@ -5,6 +5,8 @@ public static partial class InternetConnectivityMonitor
     internal interface IBackend : IDisposable
     {
         uint GetConnectivity();
+        // Drops the connection and its event registration; the next call connects again.
+        void Reset();
         void Start(Action<uint> changed);
     }
 
@@ -17,12 +19,15 @@ public static partial class InternetConnectivityMonitor
         private readonly Queue<Request> _requests = new();
         private readonly List<Subscription> _subscriptions = [];
         private readonly List<Notification> _notifications = [];
+        // Separate from the COM owner thread, so a query never waits for user code.
+        private readonly AutoResetEvent _notify = new(false);
         private Thread? _thread;
+        private Thread? _callbackThread;
         private bool _starting;
         private bool _monitoring;
+        private bool _started;
         private bool _connected;
         private bool _stopping;
-        private bool _finished;
         private Exception? _failure;
         private long _nextOrder;
         private long _cursor;
@@ -64,7 +69,10 @@ public static partial class InternetConnectivityMonitor
                             value = _connected;
                     }
                     else
-                        value = HasInternet(_backend.GetConnectivity());
+                    {
+                        value = HasInternet(Query());
+                        RestoreMonitoring();
+                    }
                 });
                 connected = value;
                 return true;
@@ -101,7 +109,7 @@ public static partial class InternetConnectivityMonitor
         {
             lock (_gate)
                 Remove(subscription);
-            if (Thread.CurrentThread != _thread)
+            if (Thread.CurrentThread != _callbackThread)
                 subscription.Completion.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult();
         }
 
@@ -113,27 +121,70 @@ public static partial class InternetConnectivityMonitor
                 subscription.Complete();
         }
 
+        // A restarted Network List service leaves the old connection dead for good, so reconnect once.
+        private uint Query()
+        {
+            try
+            {
+                return _backend.GetConnectivity();
+            }
+            catch (Exception)
+            {
+                lock (_gate)
+                    _monitoring = false;
+                _backend.Reset();
+                return _backend.GetConnectivity();
+            }
+        }
+
+        private void RestoreMonitoring()
+        {
+            if (!_started || _monitoring)
+                return;
+            try
+            {
+                EnsureMonitoring();
+            }
+            catch (Exception)
+            {
+                // The caller's query succeeded. The next query tries to register again.
+            }
+        }
+
         private void EnsureMonitoring()
         {
             if (_monitoring)
                 return;
-            bool connected = HasInternet(_backend.GetConnectivity());
+            uint connectivity = Query();
             lock (_gate)
             {
-                _connected = connected;
                 _starting = true;
+                // Query the baseline before Advise. No initial notification.
+                if (!_started)
+                    _connected = HasInternet(connectivity);
+                if (_callbackThread is null)
+                {
+                    _callbackThread = new Thread(RunCallbacks)
+                        { IsBackground = true, Name = nameof(InternetConnectivityMonitor) + " callbacks" };
+                    _callbackThread.Start();
+                }
             }
+            // A change missed while the registration was lost still reaches the subscribers.
+            if (_started)
+                Receive(connectivity);
             try
             {
-                // Query the baseline before Advise. No initial notification.
                 _backend.Start(Receive);
                 lock (_gate)
-                    _monitoring = true;
+                    _monitoring = _started = true;
             }
             catch
             {
                 lock (_gate)
-                    _notifications.Clear();
+                {
+                    if (!_started)
+                        _notifications.Clear();
+                }
                 throw;
             }
             finally
@@ -162,19 +213,12 @@ public static partial class InternetConnectivityMonitor
                 // Two independent one-shot timers: resetting one does not cancel or reorder the other.
                 notification.Due = Environment.TickCount64 + 1;
                 notification.Pending = true;
-                _wake.Set();
+                _notify.Set();
             }
         }
 
         private void Invoke(Action action)
         {
-            if (Thread.CurrentThread == _thread)
-            {
-                lock (_gate)
-                    ObjectDisposedException.ThrowIf(_stopping, this);
-                action();
-                return;
-            }
             Request request = new(action);
             lock (_gate)
             {
@@ -201,39 +245,27 @@ public static partial class InternetConnectivityMonitor
             {
                 while (true)
                 {
-                    Request? request = null;
-                    Notification? notification = null;
-                    int wait = Timeout.Infinite;
+                    Request? request;
                     lock (_gate)
                     {
                         if (_stopping)
                             break;
-                        if (_requests.Count != 0)
-                            request = _requests.Dequeue();
-                        else
-                        {
-                            long now = Environment.TickCount64;
-                            notification = TakeDue(now);
-                            if (notification is null && _notifications.Count != 0)
-                                wait = (int)Math.Clamp(_notifications.Min(item => item.Due) - now, 1, int.MaxValue);
-                        }
+                        _requests.TryDequeue(out request);
                     }
-                    if (request is not null)
+                    if (request is null)
                     {
-                        try
-                        {
-                            request.Action();
-                            request.Completion.SetResult();
-                        }
-                        catch (Exception exception)
-                        {
-                            request.Completion.SetException(exception);
-                        }
+                        _wake.WaitOne();
+                        continue;
                     }
-                    else if (notification is not null)
-                        Dispatch(notification);
-                    else
-                        _wake.WaitOne(wait);
+                    try
+                    {
+                        request.Action();
+                        request.Completion.SetResult();
+                    }
+                    catch (Exception exception)
+                    {
+                        request.Completion.SetException(exception);
+                    }
                 }
             }
             catch (Exception exception)
@@ -253,20 +285,52 @@ public static partial class InternetConnectivityMonitor
                 lock (_gate)
                 {
                     _failure = failure;
-                    _stopping = true;
                     _monitoring = false;
+                    if (!_stopping)
+                    {
+                        _stopping = true;
+                        _notify.Set();
+                    }
                     foreach (Subscription subscription in _subscriptions)
                     {
                         subscription.Active = false;
-                        subscription.Complete(failure);
+                        subscription.Failure = failure;
+                        // A running callback completes its subscription when it returns.
+                        if (!subscription.Executing)
+                            subscription.Complete(failure);
                     }
                     _subscriptions.Clear();
                     _notifications.Clear();
                     while (_requests.TryDequeue(out Request? request))
                         request.Completion.TrySetException(failure ?? new ObjectDisposedException(nameof(Monitor)));
-                    _finished = true;
                     _wake.Dispose();
                 }
+            }
+        }
+
+        private void RunCallbacks()
+        {
+            while (true)
+            {
+                Notification? notification;
+                int wait = Timeout.Infinite;
+                lock (_gate)
+                {
+                    if (_stopping)
+                    {
+                        // Nothing signals this event after the stop.
+                        _notify.Dispose();
+                        return;
+                    }
+                    long now = Environment.TickCount64;
+                    notification = TakeDue(now);
+                    if (notification is null && _notifications.Count != 0)
+                        wait = (int)Math.Clamp(_notifications.Min(item => item.Due) - now, 1, int.MaxValue);
+                }
+                if (notification is null)
+                    _notify.WaitOne(wait);
+                else
+                    Dispatch(notification);
             }
         }
 
@@ -327,7 +391,7 @@ public static partial class InternetConnectivityMonitor
                         subscription.Complete(failure);
                     }
                     else if (!subscription.Active)
-                        subscription.Complete();
+                        subscription.Complete(subscription.Failure);
                 }
             }
             lock (_gate)
@@ -338,39 +402,40 @@ public static partial class InternetConnectivityMonitor
             }
         }
 
-        // Best-effort exit cleanup stays on the COM owner thread. A blocked callback or forced
-        // termination can prevent cleanup; process exit must not wait indefinitely for user code.
+        // Best-effort exit cleanup stays on the COM owner thread. A running callback gets the rest of
+        // the time; process exit must not wait indefinitely for user code.
         internal void StopForProcessExit()
         {
-            Thread? thread = RequestStop();
-            if (thread is not null && Thread.CurrentThread != thread)
-                thread.Join(ProcessExitWaitMilliseconds);
+            long start = Environment.TickCount64;
+            RequestStop();
+            _thread?.Join(ProcessExitWaitMilliseconds);
+            if (Thread.CurrentThread != _callbackThread)
+                _callbackThread?.Join((int)Math.Max(0, ProcessExitWaitMilliseconds - (Environment.TickCount64 - start)));
         }
 
         public void Dispose()
         {
-            Thread? thread = RequestStop();
-            if (thread is not null && Thread.CurrentThread != thread)
-                thread.Join();
+            RequestStop();
+            _thread?.Join();
+            if (Thread.CurrentThread != _callbackThread)
+                _callbackThread?.Join();
         }
 
-        private Thread? RequestStop()
+        private void RequestStop()
         {
             lock (_gate)
             {
+                if (_stopping)
+                    return;
                 _stopping = true;
-                Thread? thread = _thread;
-                if (!_finished)
-                {
-                    if (thread is not null)
-                        _wake.Set();
-                    else
-                    {
-                        _finished = true;
-                        _wake.Dispose();
-                    }
-                }
-                return thread;
+                if (_thread is null)
+                    _wake.Dispose();
+                else
+                    _wake.Set();
+                if (_callbackThread is null)
+                    _notify.Dispose();
+                else
+                    _notify.Set();
             }
         }
 
