@@ -23,7 +23,7 @@ public static partial class InternetConnectivityMonitor
         private readonly AutoResetEvent _notify = new(false);
         private Thread? _thread;
         private Thread? _callbackThread;
-        private bool _starting;
+        private object? _registration;
         private bool _monitoring;
         private bool _started;
         private bool _connected;
@@ -131,7 +131,10 @@ public static partial class InternetConnectivityMonitor
             catch (Exception)
             {
                 lock (_gate)
+                {
+                    _registration = null;
                     _monitoring = false;
+                }
                 _backend.Reset();
                 return _backend.GetConnectivity();
             }
@@ -156,25 +159,28 @@ public static partial class InternetConnectivityMonitor
             if (_monitoring)
                 return;
             uint connectivity = Query();
+            object registration = new();
             lock (_gate)
             {
-                _starting = true;
+                ObjectDisposedException.ThrowIf(_stopping, this);
                 // Query the baseline before Advise. No initial notification.
                 if (!_started)
                     _connected = HasInternet(connectivity);
                 if (_callbackThread is null)
                 {
-                    _callbackThread = new Thread(RunCallbacks)
+                    Thread thread = new(RunCallbacks)
                         { IsBackground = true, Name = nameof(InternetConnectivityMonitor) + " callbacks" };
-                    _callbackThread.Start();
+                    thread.Start();
+                    _callbackThread = thread;
                 }
+                _registration = registration;
             }
             // A change missed while the registration was lost still reaches the subscribers.
             if (_started)
-                Receive(connectivity);
+                Receive(registration, connectivity);
             try
             {
-                _backend.Start(Receive);
+                _backend.Start(value => Receive(registration, value));
                 lock (_gate)
                     _monitoring = _started = true;
             }
@@ -182,23 +188,20 @@ public static partial class InternetConnectivityMonitor
             {
                 lock (_gate)
                 {
+                    _registration = null;
                     if (!_started)
                         _notifications.Clear();
                 }
                 throw;
             }
-            finally
-            {
-                lock (_gate)
-                    _starting = false;
-            }
         }
 
-        private void Receive(uint connectivity)
+        private void Receive(object registration, uint connectivity)
         {
             lock (_gate)
             {
-                if (_stopping || !(_starting || _monitoring))
+                // An in-flight COM callback can outlive Unadvise and the next Advise.
+                if (_stopping || !ReferenceEquals(registration, _registration))
                     return;
                 bool connected = HasInternet(connectivity);
                 if (_connected == connected)

@@ -118,12 +118,15 @@ internal static class Program
         using Subscription subscription = monitor.Subscribe(values.Enqueue);
 
         // The service restarts: the old connection stays dead and its events stop.
+        Action<uint> lateEvent = backend.CaptureCallback();
         backend.BreakConnection();
         backend.Current = 0;
         Check(monitor.TryGet(out bool connected) && !connected, "Query did not recover with a new connection.");
         Check(backend.Starts == 2, "Events were not registered on the new connection.");
         Until(() => values.Count == 1, "The change missed during the restart was not reported.");
         Check(monitor.TryGet(out connected, true) && !connected, "Cache kept the state from before the restart.");
+        lateEvent(0x40);
+        Check(monitor.TryGet(out connected, true) && !connected, "A retired connection overwrote the new cache.");
         backend.Emit(0x40);
         Until(() => values.Count == 2, "New connection delivers no events.");
         Check(values.ToArray().SequenceEqual(new[] { false, true }), "Wrong transitions after the restart.");
@@ -577,6 +580,8 @@ internal static class Program
             _changed = changed;
             OnStart?.Invoke();
         }
+
+        internal Action<uint> CaptureCallback() => _changed ?? throw new InvalidOperationException();
 
         internal void BreakConnection()
         {
