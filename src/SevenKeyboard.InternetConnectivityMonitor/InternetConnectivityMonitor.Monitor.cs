@@ -170,7 +170,7 @@ public static partial class InternetConnectivityMonitor
                 {
                     Thread thread = new(RunCallbacks)
                         { IsBackground = true, Name = nameof(InternetConnectivityMonitor) + " callbacks" };
-                    thread.Start();
+                    thread.UnsafeStart();
                     _callbackThread = thread;
                 }
                 _registration = registration;
@@ -232,7 +232,9 @@ public static partial class InternetConnectivityMonitor
                 {
                     Thread thread = new(Run) { IsBackground = true, Name = nameof(InternetConnectivityMonitor) };
                     thread.SetApartmentState(ApartmentState.MTA);
-                    thread.Start();
+                    // A caller's AsyncLocal change handler could query this monitor on the
+                    // new COM owner and wait for a request that only that thread can run.
+                    thread.UnsafeStart();
                     _thread = thread;
                 }
                 _requests.Enqueue(request);

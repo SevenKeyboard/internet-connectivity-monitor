@@ -15,6 +15,7 @@ internal static class Program
         try
         {
             QueryAndStartup();
+            WorkerContexts();
             InitializationFailure();
             ServiceRestart();
             QueryDuringCallback();
@@ -81,6 +82,24 @@ internal static class Program
         Check(baseline.TryGet(out connected, true) && !connected, "Query-before-Advise baseline changed.");
         Check(baseline.TryGet(out connected) && connected, "Fresh query did not expose the startup gap.");
         Console.WriteLine("PASS: bitmask, lazy startup, no initial callback, fresh/cache separation, persistent watch.");
+    }
+
+    private static void WorkerContexts()
+    {
+        var ambient = new AsyncLocal<string?> { Value = "first caller" };
+        try
+        {
+            string? ownerValue = "not started";
+            FakeBackend backend = new() { OnStart = () => ownerValue = ambient.Value };
+            using Monitor monitor = new(backend);
+            TaskCompletionSource<string?> observed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            using Subscription subscription = monitor.Subscribe(_ => observed.TrySetResult(ambient.Value));
+            Check(ownerValue is null && ambient.Value == "first caller", "COM owner captured the first caller.");
+            backend.Emit(0x40);
+            Check(observed.Task.WaitAsync(Timeout).GetAwaiter().GetResult() is null,
+                "Shared callback thread captured the first caller.");
+        }
+        finally { ambient.Value = null; }
     }
 
     private static void InitializationFailure()

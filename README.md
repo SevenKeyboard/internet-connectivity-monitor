@@ -17,5 +17,6 @@ await subscription.Completion;
 the cache. `TryGet(out connected, useCache: true)` and `Subscribe` start one shared static
 monitor, which stays active until process exit, even after the last subscription is disposed.
 
+The shared monitor and callback threads do not inherit the first caller's execution context.
 Subscription startup errors throw. An uncaught callback exception ends only that subscription
 and faults its `Completion`. Dispose when finished; completion follows any running callback's return.
